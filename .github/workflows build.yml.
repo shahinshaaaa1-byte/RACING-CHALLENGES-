@@ -1,0 +1,66 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+permissions:
+  contents: write
+env:
+  GODOT: "4.3"
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - name: Download Godot and export templates
+        run: |
+          base=https://github.com/godotengine/godot/releases/download/${GODOT}-stable
+          wget -q $base/Godot_v${GODOT}-stable_linux.x86_64.zip -O /tmp/godot.zip
+          wget -q $base/Godot_v${GODOT}-stable_export_templates.tpz -O /tmp/templates.tpz
+          unzip -q /tmp/godot.zip -d /tmp/godot
+          sudo mv /tmp/godot/Godot_v${GODOT}-stable_linux.x86_64 /usr/local/bin/godot
+          dir=$HOME/.local/share/godot/export_templates/${GODOT}.stable
+          mkdir -p $dir
+          unzip -q /tmp/templates.tpz -d /tmp/tpl
+          mv /tmp/tpl/templates/* $dir/
+      - name: Android tools and Godot settings
+        run: |
+          yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "platform-tools" "build-tools;34.0.0" "platforms;android-34" > /dev/null
+          mkdir -p $HOME/.config/godot
+          printf '[gd_resource type="EditorSettings" format=3]\n\n[resource]\nexport/android/android_sdk_path = "%s"\nexport/android/java_sdk_path = "%s"\n' "$ANDROID_HOME" "$JAVA_HOME" > $HOME/.config/godot/editor_settings-4.3.tres
+      - name: Test that the game runs and a race can finish
+        run: |
+          godot --headless --import || true
+          timeout 600 godot --headless --fixed-fps 30 -- --autotest 2>&1 | tee test.log
+          if grep -E "SCRIPT ERROR|Parse Error|SHADER ERROR" test.log; then exit 1; fi
+          grep "AUTOTEST finished" test.log
+      - name: Create a temporary signing key
+        run: |
+          # New key and password on every run. Neither is stored in the repository.
+          export KEY_PASS=$(openssl rand -hex 16)
+          echo "::add-mask::$KEY_PASS"
+          KEY="$RUNNER_TEMP/temp-debug.keystore"
+          keytool -genkeypair -keystore "$KEY" -storetype PKCS12 -alias androiddebugkey \
+            -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US" \
+            -storepass:env KEY_PASS -keypass:env KEY_PASS
+          for kind in DEBUG RELEASE; do
+            echo "GODOT_ANDROID_KEYSTORE_${kind}_PATH=$KEY" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_${kind}_USER=androiddebugkey" >> "$GITHUB_ENV"
+            echo "GODOT_ANDROID_KEYSTORE_${kind}_PASSWORD=$KEY_PASS" >> "$GITHUB_ENV"
+          done
+      - name: Build APK
+        run: |
+          godot --headless --export-release "Android" RacingChallenge.apk
+          test -s RacingChallenge.apk
+          $ANDROID_HOME/build-tools/34.0.0/apksigner verify RacingChallenge.apk
+          ls -lh RacingChallenge.apk
+      - name: Delete the temporary key
+        if: always()
+        run: rm -f "$RUNNER_TEMP/temp-debug.keystore"
+      - name: Publish download link
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create build-${{ github.run_number }} RacingChallenge.apk --title "RACING CHALLENGE build ${{ github.run_number }}" --notes "Android APK"
